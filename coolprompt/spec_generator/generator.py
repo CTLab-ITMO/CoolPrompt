@@ -24,6 +24,7 @@ from coolprompt.spec_generator.distribution import (
 )
 from coolprompt.spec_generator.schemas import TaskExamples
 from coolprompt.spec_generator.models import (
+    DiscardedExample,
     Example,
     GenerationContext,
     GenerationResult,
@@ -33,6 +34,7 @@ from coolprompt.spec_generator.prompt_builder import GenerationPromptBuilder
 from coolprompt.spec_generator.spec_builder import SpecBuilder
 from coolprompt.spec_generator.utils.model_utils import invoke_structured
 from coolprompt.spec_generator.utils.retry import RetryConfig, invoke_with_retry
+from coolprompt.spec_generator.validation.dataset_validator import DatasetValidator
 from coolprompt.spec_generator.validation.format import Deduplicator, ExampleValidator
 from coolprompt.spec_generator.validation.pipeline import ValidationPipeline
 from coolprompt.utils.enums import Task
@@ -59,8 +61,8 @@ def _batch_sizes(total: int, batch_size: int) -> Iterator[int]:
 def _validate_generation_args(num_samples: int, batch_size: int) -> None:
     """Validate public generation arguments."""
 
-    if type(num_samples) is not int or not 1 <= num_samples <= 100:
-        raise ValueError("num_samples must be between 1 and 100")
+    if type(num_samples) is not int or num_samples < 1:
+        raise ValueError("num_samples must be a positive integer")
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be at least 1")
 
@@ -97,14 +99,16 @@ class SyntheticDataGenerator:
         *,
         task_spec_model: BaseLanguageModel | None = None,
         distribution_model: BaseLanguageModel | None = None,
+        dataset_validator: DatasetValidator | None = None,
     ) -> None:
-        """Initialize generation, specification, and distribution components."""
+        """Create a generator that expands seed examples into a synthetic dataset for a task."""
 
         if type(max_topup_attempts) is not int or max_topup_attempts < 1:
             raise ValueError("max_topup_attempts must be a positive integer")
         self._model = model
         self._retry_config = retry_config or RetryConfig()
         self._max_topup_attempts = max_topup_attempts
+        self._dataset_validator = dataset_validator
 
         self._spec_builder = SpecBuilder(
             model=model,
@@ -121,6 +125,7 @@ class SyntheticDataGenerator:
         )
 
         self._last_distribution: TaskDistribution | None = None
+        self._discarded: list[DiscardedExample] = []
         self._last_generation_state: GenerationState | None = None
 
     def build_context(
@@ -153,21 +158,24 @@ class SyntheticDataGenerator:
         detect_dataset: bool = False,
         num_samples: int = 40,
         batch_size: int = 15,
-        use_task_distribution: bool = True,
-        feedback_controlled: bool = True,
+        use_task_distribution: bool | None = None,
+        feedback_controlled: bool | None = None,
         strict_coverage: bool = False,
     ) -> GenerationResult:
-        """Generate exactly ``num_samples`` synthetic examples."""
+        """Generate exactly ``num_samples`` examples; axes are on by default only without seeds."""
 
         _validate_generation_args(num_samples, batch_size)
 
-        if feedback_controlled and not use_task_distribution:
+        if feedback_controlled and use_task_distribution is False:
             raise ValueError("feedback_controlled requires use_task_distribution=True")
-        if strict_coverage and not feedback_controlled:
+        if strict_coverage and feedback_controlled is False:
             raise ValueError("strict_coverage requires feedback_controlled=True")
+        if strict_coverage and use_task_distribution is False:
+            raise ValueError("strict_coverage requires use_task_distribution=True")
 
         self._last_distribution = None
         self._last_generation_state = None
+        self._discarded = []
 
         context = self.build_context(
             prompt,
@@ -177,6 +185,16 @@ class SyntheticDataGenerator:
             detect_dataset=detect_dataset,
         )
         self._validate_context(context)
+
+        if use_task_distribution is None:
+            use_task_distribution = (
+                task_distribution is not None
+                or not context.seed_examples
+                or bool(feedback_controlled)
+                or strict_coverage
+            )
+        if feedback_controlled is None:
+            feedback_controlled = use_task_distribution
 
         distribution = self._resolve_distribution(
             prompt=prompt,
@@ -222,6 +240,7 @@ class SyntheticDataGenerator:
         return GenerationResult(
             examples=tuple(generated),
             context=context,
+            discarded=tuple(self._discarded),
         )
 
     def _resolve_distribution(
@@ -300,8 +319,9 @@ class SyntheticDataGenerator:
         """Generate examples in bounded batches with optional distribution guidance."""
 
         generated: list[Any] = []
+        requested = 0
 
-        for size in _batch_sizes(total, batch_size):
+        for batch_index, size in enumerate(_batch_sizes(total, batch_size), start=1):
             request = (
                 self._prompt_builder.regular(context, size)
                 if distribution is None
@@ -311,12 +331,19 @@ class SyntheticDataGenerator:
                     distribution,
                 )
             )
-            generated.extend(
-                self._call_model(
-                    request,
-                    context.spec.task,
-                    with_axis_tags=distribution is not None,
-                )
+            batch = self._call_model(
+                request,
+                context.spec.task,
+                with_axis_tags=distribution is not None,
+            )
+            generated.extend(batch)
+            requested += size
+            logger.info(
+                "Generation batch %d: received=%d, progress=%d/%d requested",
+                batch_index,
+                len(batch),
+                min(requested, total),
+                total,
             )
 
         return generated
@@ -726,5 +753,7 @@ class SyntheticDataGenerator:
         return ValidationPipeline(
             validator=ExampleValidator(),
             deduplicator=Deduplicator(),
+            dataset_validator=self._dataset_validator,
             max_topup_attempts=self._max_topup_attempts,
+            on_discard=lambda example: self._discarded.append(example),
         )

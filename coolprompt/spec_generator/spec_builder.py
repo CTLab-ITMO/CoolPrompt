@@ -6,7 +6,7 @@ import json
 from collections.abc import Sequence
 
 from langchain_core.language_models.base import BaseLanguageModel
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from coolprompt.spec_generator.models import (
     Example,
@@ -125,6 +125,32 @@ def _apply_draft(
     return TaskSpec.model_validate(spec.model_dump() | updates)
 
 
+class _SpecResponse(TaskSpec):
+    """The model's raw answer: labels are checked after seed labels are filled in."""
+
+    @model_validator(mode="after")
+    def validate_labels(self) -> "_SpecResponse":
+        return self
+
+
+def _labels_from_seeds(outputs: Sequence[str], task_given: bool) -> tuple[str, ...]:
+    """Distinct seed outputs; if none repeats, only when the draft says classification."""
+
+    labels: dict[str, str] = {}
+    for value in outputs:
+        labels.setdefault(value.casefold(), value)
+    if len(labels) == len(outputs) and not task_given:
+        raise SpecResponseError(
+            "Classification spec has no labels and no seed output repeats. Pass "
+            "TaskSpecDraft(task=Task.CLASSIFICATION) to use the seed outputs as "
+            "labels, or TaskSpecDraft(labels=(...)) to set them."
+        )
+    logger.warning(
+        "TaskSpec has no labels; using the seed outputs: %s", ", ".join(labels.values())
+    )
+    return tuple(labels.values())
+
+
 class SpecBuilder:
     """Infer a complete TaskSpec from a natural-language prompt."""
 
@@ -163,7 +189,8 @@ class SpecBuilder:
         seed_examples, from_dataset = self._resolve_examples(examples, dataset)
 
         request = _build_request(prompt, seed_examples, dataset, draft)
-        spec = self._invoke(request, draft)
+        seed_outputs = [value for e in seed_examples if (value := e.output.strip())]
+        spec = self._invoke(request, draft, seed_outputs)
 
         dataset = self._validate_dataset_match(spec, dataset)
 
@@ -242,19 +269,31 @@ class SpecBuilder:
         self,
         request: str,
         draft: TaskSpecDraft | None = None,
+        seed_outputs: Sequence[str] = (),
     ) -> TaskSpec:
-        """Invoke the specification model with retry handling."""
+        """Infer the spec with retries; fill missing classification labels from the seeds."""
 
         def attempt() -> TaskSpec:
             try:
-                spec = parse_structured(
+                response = parse_structured(
                     self._spec_model,
                     request,
-                    TaskSpec,
+                    _SpecResponse,
                     error_cls=SpecResponseError,
                     label="Specification",
                 )
-                return _apply_draft(spec, draft)
+                data = response.model_dump()
+                task = (draft.task if draft is not None else None) or response.task
+                if task == Task.CLASSIFICATION and not data.get("labels"):
+                    if draft is not None and draft.labels:
+                        data["labels"] = draft.labels
+                    elif seed_outputs:
+                        data["labels"] = _labels_from_seeds(
+                            seed_outputs,
+                            task_given=draft is not None and bool(draft.task),
+                        )
+                    data["task"] = task
+                return _apply_draft(TaskSpec.model_validate(data), draft)
             except ValidationError as exc:
                 raise SpecResponseError(
                     "Specification failed validation after applying user overrides."

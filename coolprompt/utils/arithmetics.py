@@ -1,4 +1,5 @@
 import re
+from decimal import Decimal
 
 
 def clip(x, left, right):
@@ -15,7 +16,9 @@ def mean(lst):
 
 def extract_number_from_text(text):
     """Return the last integer or decimal number found in ``text``."""
-    extracted = re.findall(r"-?\d+(?:\.\d+)?", text)
-    if len(extracted) == 0:
+
+    found = re.findall(r"-?(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?", str(text))
+    if not found:
         return ""
-    return extracted[-1]
+    value = Decimal(found[-1].replace(",", ""))
+    return format(value.normalize(), "f") if value else "0"

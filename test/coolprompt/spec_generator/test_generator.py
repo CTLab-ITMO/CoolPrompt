@@ -11,6 +11,7 @@ from coolprompt.spec_generator.distribution import (
     coverage_gaps,
 )
 from coolprompt.spec_generator.utils.retry import RetryConfig
+from coolprompt.spec_generator.validation.dataset_validator import DatasetValidator
 from coolprompt.utils.enums import Task
 
 
@@ -151,6 +152,104 @@ def test_generator_builds_spec_and_respects_batch_sizes_without_api_calls() -> N
     ]
     assert result.context.spec.description == "Write a short answer."
     assert generation_model.calls == 2
+
+
+def test_with_seed_examples_the_default_uses_no_axes() -> None:
+    generation_model = _GenerationModel()
+    distribution_model = _DistributionModel()
+    generator = SyntheticDataGenerator(
+        model=generation_model,
+        task_spec_model=_SpecModel(),
+        distribution_model=distribution_model,
+        retry_config=RetryConfig(
+            max_retries=0,
+            min_wait_seconds=0,
+            max_wait_seconds=0,
+        ),
+    )
+
+    result = generator.generate(
+        prompt="Answer each question.",
+        draft=TaskSpecDraft(task=Task.GENERATION),
+        examples=[
+            ("Which planet is the largest?", "Jupiter is the largest planet."),
+            ("What makes a rainbow?", "Sunlight refracted by raindrops."),
+        ],
+        detect_dataset=False,
+        num_samples=3,
+        batch_size=2,
+    )
+
+    assert len(result.dataset) == 3
+    assert distribution_model.calls == 0
+    assert generator.last_distribution is None
+    assert generator.last_generation_state is None
+
+
+@pytest.mark.parametrize(
+    "request_flag", [{"feedback_controlled": True}, {"strict_coverage": True}]
+)
+def test_with_seed_examples_a_coverage_request_turns_the_axes_on(
+    request_flag: dict[str, bool],
+) -> None:
+    generation_model = _FeedbackGenerationModel()
+    distribution_model = _DistributionModel()
+    generator = SyntheticDataGenerator(
+        model=generation_model,
+        task_spec_model=_SpecModel(),
+        distribution_model=distribution_model,
+        retry_config=RetryConfig(
+            max_retries=0,
+            min_wait_seconds=0,
+            max_wait_seconds=0,
+        ),
+    )
+
+    result = generator.generate(
+        prompt="Answer each science question.",
+        draft=TaskSpecDraft(task=Task.GENERATION),
+        examples=[
+            ("Which planet is the largest?", "Jupiter is the largest planet."),
+            ("What makes a rainbow?", "Sunlight refracted by raindrops."),
+        ],
+        detect_dataset=False,
+        num_samples=2,
+        batch_size=2,
+        **request_flag,
+    )
+
+    assert len(result.dataset) == 2
+    assert distribution_model.calls == 1
+    assert generator.last_generation_state is not None
+
+
+def test_strict_coverage_without_axes_fails_before_any_model_call() -> None:
+    class _CountingSpecModel(_SpecModel):
+        calls = 0
+
+        def invoke(self, request: str) -> dict[str, object]:
+            self.calls += 1
+            return super().invoke(request)
+
+    spec_model = _CountingSpecModel()
+    generation_model = _GenerationModel()
+    generator = SyntheticDataGenerator(
+        model=generation_model,
+        task_spec_model=spec_model,
+    )
+
+    with pytest.raises(ValueError, match="use_task_distribution=True"):
+        generator.generate(
+            prompt="Answer each question.",
+            draft=TaskSpecDraft(task=Task.GENERATION),
+            detect_dataset=False,
+            num_samples=2,
+            strict_coverage=True,
+            use_task_distribution=False,
+        )
+
+    assert spec_model.calls == 0
+    assert generation_model.calls == 0
 
 
 def test_default_feedback_generation_covers_axes_deduplicates_and_tops_up() -> None:
@@ -853,7 +952,6 @@ def test_post_target_resets_stalls_after_partial_gap_progress() -> None:
     ("num_samples", "batch_size", "message"),
     (
         (0, 1, "num_samples"),
-        (101, 1, "num_samples"),
         (1, 0, "batch_size"),
         (True, 1, "num_samples"),
     ),
@@ -895,3 +993,63 @@ def test_generator_rejects_incompatible_feature_flags() -> None:
             feedback_controlled=False,
             strict_coverage=True,
         )
+
+
+def test_generation_prompts_do_not_demand_clear_cut_examples() -> None:
+    from coolprompt.utils.prompt_templates.spec_generator_templates import (
+        SPEC_REGULAR_CLASSIFICATION_TEMPLATE,
+    )
+
+    assert "clearly correct" not in SPEC_REGULAR_CLASSIFICATION_TEMPLATE
+    assert "indirect, implicit, or mixed" in SPEC_REGULAR_CLASSIFICATION_TEMPLATE
+
+
+class _CopyingGenerationModel:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def invoke(self, request: str) -> str:
+        self.calls += 1
+        batches = (
+            [
+                {
+                    "input": "What causes ocean tides?",
+                    "output": "What causes ocean tides?",
+                },
+                {
+                    "input": "How does photosynthesis work?",
+                    "output": "Plants turn light into sugar.",
+                },
+            ],
+            [{"input": "Why is the sky blue?", "output": "Air scatters blue light."}],
+        )
+        return json.dumps({"examples": batches[self.calls - 1]})
+
+
+def test_a_dataset_validator_given_to_the_generator_checks_every_candidate() -> None:
+    generation_model = _CopyingGenerationModel()
+    generator = SyntheticDataGenerator(
+        model=generation_model,
+        task_spec_model=_SpecModel(),
+        retry_config=RetryConfig(max_retries=0, min_wait_seconds=0, max_wait_seconds=0),
+        dataset_validator=DatasetValidator(),
+    )
+
+    result = generator.generate(
+        prompt="Answer each question.",
+        draft=TaskSpecDraft(task=Task.GENERATION),
+        detect_dataset=False,
+        num_samples=2,
+        use_task_distribution=False,
+        feedback_controlled=False,
+    )
+
+    assert result.dataset == ["How does photosynthesis work?", "Why is the sky blue?"]
+    assert generation_model.calls == 2
+    assert [(d.input, d.stage, d.reasons) for d in result.discarded] == [
+        (
+            "What causes ocean tides?",
+            "rules",
+            ("output_differs_from_input: the output repeats the input",),
+        )
+    ]

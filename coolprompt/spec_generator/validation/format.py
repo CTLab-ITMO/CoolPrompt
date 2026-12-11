@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import unicodedata
 from html import unescape
 from typing import Any
@@ -36,6 +37,7 @@ class ExampleValidator:
 
         valid: list[Example] = []
         invalid: list[Any] = []
+        self.errors: list[str] = []
 
         for raw in raw_examples:
             try:
@@ -52,6 +54,7 @@ class ExampleValidator:
             except (ValidationError, AttributeError, TypeError, ValueError) as exc:
                 logger.info("Rejected example: %s | error=%s", raw, exc)
                 invalid.append(raw)
+                self.errors.append(str(exc).splitlines()[0][:200])
 
         return valid, invalid
 
@@ -176,6 +179,12 @@ class Deduplicator:
                 & (word_similarities >= self._word_threshold)
             ).any()
         )
+
+    def copy(self) -> Deduplicator:
+        """An independent copy: candidates accepted by it are not committed to this index."""
+        clone = copy.copy(self)
+        clone._seen_inputs = set(self._seen_inputs)
+        return clone
 
     def accept(self, example: Example) -> bool:
         """Accept an example unless its input duplicates an accepted input."""

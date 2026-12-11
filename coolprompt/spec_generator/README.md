@@ -4,9 +4,9 @@
 and generates synthetic input/output examples for classification and generation
 tasks.
 
-Generated examples are structurally validated, duplicate and near-duplicate
-inputs are filtered out, and dataset diversity can be guided through
-task-specific coverage axes.
+Generated examples are structurally validated, can optionally be checked for
+correctness by a model, duplicate and near-duplicate inputs are filtered out,
+and dataset diversity can be guided through task-specific coverage axes.
 
 ## Quick start
 
@@ -47,9 +47,19 @@ print(result.target)
 - `dataset`: generated inputs as a list of strings;
 - `target`: generated outputs as a list of strings;
 - `context`: the resolved `GenerationContext`, including `context.spec`,
-  `context.dataset_name`, and `context.seed_examples`.
+  `context.dataset_name`, and `context.seed_examples`;
+- `discarded`: generated pairs left out by a check (see
+  [Validation and deduplication](#validation-and-deduplication)).
 
-Generated examples are returned in memory and are not saved automatically.
+Generated examples are returned in memory and are not saved automatically. To save
+them as JSON:
+
+```python
+import json
+
+with open("dataset.json", "w", encoding="utf-8") as f:
+    json.dump([e.model_dump() for e in result.examples], f, ensure_ascii=False, indent=2)
+```
 
 ## Parameters
 
@@ -100,7 +110,9 @@ result.context.dataset_name
 
 ### `num_samples`
 
-`40` by default. It must be an integer between `1` and `100`.
+`40` by default. It must be a positive integer. Large requests are split into
+batches of up to `batch_size`; token usage also depends on example length and
+on how many extra candidates are needed.
 
 The generator returns exactly the requested number of examples or raises
 `RuntimeError` if enough valid examples cannot be produced within the bounded
@@ -121,14 +133,17 @@ behavior of custom distributions in classification tasks.
 
 ### `use_task_distribution`
 
-`True` by default.
+`None` by default: coverage axes are used if no seed examples are given, a
+`task_distribution` is supplied, or `feedback_controlled` or `strict_coverage`
+is `True`. Otherwise, each new example follows an assigned seed (see
+[Seed forms](#seed-forms)).
 
 When enabled, the generator uses either the supplied `task_distribution` or an
 inferred distribution. When disabled, no distribution is used.
 
 ### `feedback_controlled`
 
-`True` by default.
+`None` by default: follows `use_task_distribution`.
 
 Enables the coverage-gap loop described in
 [Distribution-aware generation](#distribution-aware-generation) and requires
@@ -147,6 +162,13 @@ If final coverage remains incomplete:
 `strict_coverage=True` requires `feedback_controlled=True`. See
 [Coverage checks](#coverage-checks) for the semantic limitations of tracked
 coverage.
+
+### Seed forms
+
+When seed examples are given and no task distribution is used, the prompt
+assigns one seed example to each example to write (`<form_plan>`). The writer
+is instructed to keep that seed's form and difficulty but use a different
+solution route.
 
 ## Task specification
 
@@ -171,11 +193,8 @@ result.context.spec
 For classification tasks, at least one label is required. For other tasks,
 labels must not be provided.
 
-The deterministic validator enforces the example structure, non-empty input,
-the empty-output policy, and classification labels. Other semantic properties,
-including compliance with `input_format`, `output_format`, `requirements`, and
-language, are communicated through the generation prompt and are not
-independently verified.
+`input_format`, `output_format`, `requirements`, and language are only given to
+the model in the prompt and are not checked.
 
 Conceptually:
 
@@ -185,13 +204,10 @@ Conceptually:
 
 ## Distribution-aware generation
 
-Distribution-aware, feedback-controlled generation is enabled by default.
-When no explicit distribution is supplied, the generator infers meaningful
-axes of variation from:
-
-- the original prompt;
-- the resolved `TaskSpec`;
-- reference examples as additional task context.
+Distribution-aware, feedback-controlled generation is on by default when no
+seed examples are given (see [`use_task_distribution`](#use_task_distribution)).
+Without an explicit distribution, the generator infers coverage axes from the
+prompt, the resolved `TaskSpec`, and any seed examples.
 
 During feedback-controlled generation, the generator:
 
@@ -332,6 +348,63 @@ candidates are requested within a bounded number of top-up attempts. During
 feedback-controlled generation, previously accepted examples are also shown
 to later generation calls to discourage repetition.
 
+`result.discarded` lists the pairs rejected during generation, each with a
+`status` (`reject`, or `review` if the model check could not decide), the
+`stage` that rejected it (`format`, `duplicate`, and with a
+[dataset validator](#dataset-validation) also `rules` or `model`), and the
+`reasons`. Surplus candidates and candidates skipped for coverage targets are
+not listed:
+
+```python
+from collections import Counter
+
+print(Counter(d.stage for d in result.discarded))
+review = [d for d in result.discarded if d.status == "review"]
+```
+
+## Dataset validation
+
+`DatasetValidator` checks generated pairs with rules and, if a model is given,
+with a model check. It is off by default; to check each candidate before it is
+accepted, pass one to the generator:
+
+```python
+from coolprompt.spec_generator.validation.dataset_validator import DatasetValidator
+
+generator = SyntheticDataGenerator(
+    model=model,
+    dataset_validator=DatasetValidator(model=model),
+)
+```
+
+The validator infers the answer form (label, input span, number, or free text)
+from `TaskSpec.labels` and the seed outputs. Each candidate then goes through
+two steps:
+
+1. **Rules** (no model calls): the output is non-empty unless empty outputs
+   are allowed, differs from the input, and matches the form: a valid label,
+   a span of the input, or a number. With too few seeds to determine the form,
+   the form rule is skipped.
+2. **Model check**: a model answers the input without seeing the proposed
+   output. If the answers differ or the model flags the input, the pair goes
+   to a judge. Free-text outputs skip this step.
+
+Pairs left undecided by the model check are marked `review` and never
+accepted. If the checker model keeps failing, validation stops rather than
+accept unchecked pairs. Only as many distinct inputs as are still needed are
+sent to the model.
+
+To check an existing dataset:
+
+```python
+checked = DatasetValidator(model=model).validate(spec, seeds, pairs)
+checked.accepted, checked.rejected, checked.review
+```
+
+Here `spec` is a `TaskSpec` (for example, `result.context.spec`), and `seeds`
+and `pairs` are `(input, output)` tuples or `Example` objects. `validate()`
+also rejects repeated inputs. Without a `model`, only the rules run.
+
 ## Arithmetic validation
 
 `MathValidator` is an optional post-generation validator for arithmetic word
@@ -368,8 +441,10 @@ validator = create_math_validator(
 
 validation = validator.validate(
     [
-        MathExample(input=item.input, output=item.output)
-        for item in result.examples
+        MathExample(
+            input="A box holds 6 rows of 4 pencils. How many pencils are in it?",
+            output="24",
+        )
     ]
 )
 
@@ -380,8 +455,8 @@ validated_examples = [
 ]
 ```
 
-Only accepted and corrected examples are retained; rejected and uncertain
-examples are excluded.
+The comprehension above keeps accepted and corrected examples; rejected and
+uncertain examples are excluded.
 
 The validator returns one of four statuses:
 
