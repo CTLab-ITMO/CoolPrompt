@@ -2,6 +2,7 @@
 
 from .generator import SyntheticDataGenerator
 from .models import (
+    DiscardedExample,
     Example,
     GenerationContext,
     GenerationResult,
@@ -15,6 +16,7 @@ from .validation import Deduplicator, ExampleValidator, ValidationPipeline
 
 __all__ = [
     "Deduplicator",
+    "DiscardedExample",
     "Example",
     "ExampleValidator",
     "GenerationContext",

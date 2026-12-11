@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -10,6 +11,7 @@ from coolprompt.spec_generator.distribution import TaskDistribution
 from coolprompt.spec_generator.models import Example, GenerationContext
 from coolprompt.utils.prompt_templates.snippets_templates import (
     DISTRIBUTION_AWARE_GUIDANCE,
+    SEED_FORM_GUIDANCE,
     TAGGED_GENERATION_OUTPUT_CONTRACT,
     TARGETED_GUIDANCE,
 )
@@ -89,17 +91,47 @@ def _avoid_lines(avoid: Sequence[dict[str, Any]]) -> str:
     )
 
 
-def _examples(examples: Sequence[Example]) -> str:
-    """Render examples as JSON for inclusion in a prompt."""
+def _examples(examples: Sequence[Example], *, ids: bool = False) -> str:
+    """Render examples as JSON; with ``ids``, number them S1, S2, ... for reference."""
 
     if not examples:
         return "None"
 
     return json.dumps(
-        [{"input": example.input, "output": example.output} for example in examples],
+        [
+            {
+                **({"id": f"S{index}"} if ids else {}),
+                "input": example.input,
+                "output": example.output,
+            }
+            for index, example in enumerate(examples, start=1)
+        ],
         ensure_ascii=False,
         indent=2,
     )
+
+
+def _form_anchors(pool: Sequence[int], count: int, rng: random.Random) -> list[int]:
+    """``count`` seeds from ``pool``, each used once before any repeats."""
+
+    anchors: list[int] = []
+    while len(anchors) < count:
+        cycle = list(pool)
+        rng.shuffle(cycle)
+        anchors.extend(cycle)
+    return anchors[:count]
+
+
+def _form_plan(seeds: Sequence[Example], count: int, rng: random.Random) -> str:
+    """Assign each example to write a randomly drawn seed whose form it should follow."""
+
+    if not seeds or count <= 0:
+        return "None"
+    forms = ", ".join(
+        f"S{i + 1} ({len(seeds[i].input.split())} words)"
+        for i in _form_anchors(range(len(seeds)), count, rng)
+    )
+    return f"- this batch: write its {count} example(s) in the forms of {forms}"
 
 
 def _limited_examples(
@@ -157,10 +189,18 @@ def _insert_guidance(
 class GenerationPromptBuilder:
     """Build regular, distribution-aware, and targeted prompts."""
 
+    def __init__(self, seed: int = 0) -> None:
+        self._rng = random.Random(seed)
+
     def regular(self, context: GenerationContext, n: int) -> str:
         """Build a standard generation prompt for the requested batch size."""
 
-        return self._render(context, n)
+        base = self._render(context, n)
+        seeds = context.seed_examples
+        if not seeds:
+            return base
+        plan = _form_plan(seeds, n, self._rng)
+        return _insert_guidance(base, SEED_FORM_GUIDANCE.format(form_plan=plan))
 
     def distribution_aware(
         self,
@@ -182,7 +222,7 @@ class GenerationPromptBuilder:
         )
 
         return _insert_guidance(
-            self.regular(context, n),
+            self._render(context, n),
             guidance,
             output_contract=TAGGED_GENERATION_OUTPUT_CONTRACT,
         )
@@ -205,7 +245,7 @@ class GenerationPromptBuilder:
             accepted_examples=_limited_examples(accepted_examples, 10, latest=True),
         )
         return _insert_guidance(
-            self.regular(context, n),
+            self._render(context, n),
             guidance,
             output_contract=TAGGED_GENERATION_OUTPUT_CONTRACT,
         )
@@ -224,7 +264,7 @@ class GenerationPromptBuilder:
 
         return template.format(
             **self._args(context),
-            reference_examples=_examples(context.seed_examples),
+            reference_examples=_examples(context.seed_examples, ids=True),
             num_samples=n,
         )
 

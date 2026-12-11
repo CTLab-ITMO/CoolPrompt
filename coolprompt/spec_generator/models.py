@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -102,11 +102,28 @@ class GenerationContext(StrictModel):
     seed_examples: tuple[Example, ...] = ()
 
 
+DiscardStatus = Literal["reject", "review"]
+DiscardStage = Literal["format", "rules", "model", "duplicate"]
+
+
+class DiscardedExample(StrictModel):
+    """A generated pair left out of the dataset, with the check that left it out and why."""
+
+    input: str
+    output: str
+    status: DiscardStatus
+    """review: the model check gave no decision; the pair may be correct."""
+    stage: DiscardStage
+    reasons: tuple[str, ...] = ()
+
+
 class GenerationResult(StrictModel):
     """Final generated dataset."""
 
     examples: tuple[Example, ...]
     context: GenerationContext
+    discarded: tuple[DiscardedExample, ...] = ()
+    """Pairs that failed a check during generation; surplus pairs are not listed."""
 
     @property
     def dataset(self) -> list[str]:

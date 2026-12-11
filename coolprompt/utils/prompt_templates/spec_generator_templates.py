@@ -160,15 +160,26 @@ Valid labels:
 {labels}
 Language: {language}
 
-Reference examples:
+Seed examples provided for this generation (None if none were passed):
 {reference_examples}
+Use these examples to understand task validity and formatting. Unless targets below say otherwise,
+their frequency does not define the desired output distribution.
+They are real examples of the task: the model of what real inputs and outputs look like.
+- Keep their FORM: register and tone, length and density of detail, how the
+  input is structured, how questions or requests are phrased, the kinds of
+  names, numbers, and details they contain, and their natural imperfections.
+  A reader should not be able to tell your examples from them by style.
+- Change their CONTENT: each new example must be about a different subject,
+  with different facts and a different question or request than any seed.
 
 Rules:
 - Every input must follow the task and input format.
 - Every output must be exactly one valid label with no extra text.
-- Make exactly one label clearly correct.
-- Balance labels as evenly as possible.
-- Do not copy or lightly paraphrase reference examples.
+- The output must be the single label best supported by the input under the
+  task definition. The evidence for it may be indirect, implicit, or mixed
+  with weaker cues for another label, as in real data; do not make the
+  signal more explicit than real inputs of this kind would.
+- Do not reuse the subject, facts, or wording of a seed example; reuse only its form.
 - Avoid duplicate and near-duplicate inputs.
 
 Return only:
@@ -185,14 +196,28 @@ Requirements:
 {requirements}
 Language: {language}
 
-Reference examples:
+Seed examples provided for this generation (None if none were passed):
 {reference_examples}
+Use these examples to understand task validity and formatting.
+They are real examples of the task: the model of what real inputs and outputs look like.
+- Keep their FORM: register and tone, length and density of detail, how the
+  input is structured, how questions or requests are phrased, the kinds of
+  names, numbers, and details they contain, and their natural imperfections.
+  A reader should not be able to tell your examples from them by style.
+- Change their CONTENT: each new example must be about a different subject,
+  with different facts and a different question or request than any seed.
 
 Rules:
 - Every input must follow the task and input format.
 - Every output must correctly solve its input.
 - Outputs must be supported by the input and task rules.
-- Do not copy or lightly paraphrase reference examples.
+- Do not simplify inputs to make the correct output obvious. Match the
+  reasoning depth, irrelevant details, and ambiguity of real inputs of this
+  kind; avoid only inputs that are artificially convoluted or cannot be
+  resolved under the task definition.
+- Write each input the way real inputs of this task are written, not around
+  its output: do not compose the input so that the answer stands out.
+- Do not reuse the subject, facts, or wording of a seed example; reuse only its form.
 - Avoid duplicate and near-duplicate inputs.
 
 Return only:
